@@ -108,10 +108,10 @@ enum Commands {
         #[arg(long)]
         to: Option<String>,
     },
-    /// Compare and reconcile global skills, plugins, extensions, and custom agents across hosts (`~/.agents/skills` & `~/.gemini`)
-    #[command(visible_aliases = ["catalog", "extensions", "plugins"])]
+    /// Compare and reconcile global instructions, rules, skills, plugins, extensions, and custom agents across hosts (`~/.agents` & `~/.gemini`)
+    #[command(visible_aliases = ["catalog", "extensions", "plugins", "rules"])]
     Skills {
-        /// Categories to inspect (`skills`, `plugins`, `extensions`, `agents`, or `all`)
+        /// Categories to inspect (`instructions`, `rules`, `skills`, `plugins`, `extensions`, `agents`, or `all`)
         #[arg(short = 'k', long = "kind", value_delimiter = ',')]
         kinds: Vec<String>,
         /// Also list byte-for-byte identical items in the comparison table

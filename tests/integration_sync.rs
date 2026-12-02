@@ -758,3 +758,429 @@ fn test_global_catalog_skills_plugins_version_diff_quarantine_and_actions() {
     .unwrap();
     assert!(!r_old.exists());
 }
+
+fn create_conversation_db_with_steps(db_path: &Path, uri: &str, step_count: i64, marker: &str) {
+    create_conversation_db(db_path, uri);
+    let conn = Connection::open(db_path).unwrap();
+    for i in 1..=step_count {
+        conn.execute(
+            "INSERT INTO steps (idx, metadata, step_payload) VALUES (?1, ?2, ?3)",
+            params![i, marker.as_bytes(), marker.as_bytes()],
+        )
+        .unwrap();
+    }
+}
+
+fn count_db_steps_and_marker(db_path: &Path) -> (i64, String) {
+    let conn = Connection::open(db_path).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM steps", [], |r| r.get(0))
+        .unwrap();
+    let payload: Vec<u8> = conn
+        .query_row("SELECT step_payload FROM steps WHERE idx = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    (count, String::from_utf8_lossy(&payload).to_string())
+}
+
+fn set_file_mtime_secs_ago(path: &Path, secs_ago: u64) {
+    use std::time::{Duration, SystemTime};
+    let target = SystemTime::now() - Duration::from_secs(secs_ago);
+    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_modified(target).unwrap();
+}
+
+#[test]
+fn test_split_brain_authoritative_db_overwrite_and_backup() {
+    let tmp = TempDir::new().unwrap();
+    let mac_home_dir = tmp.path().join("Users/alice");
+    let remote_home_dir = tmp.path().join("home/remote/alice");
+    fs::create_dir_all(&mac_home_dir).unwrap();
+    fs::create_dir_all(&remote_home_dir).unwrap();
+
+    let mac_home = normalize_project_path(&mac_home_dir)
+        .to_string_lossy()
+        .to_string();
+    let remote_home = normalize_project_path(&remote_home_dir)
+        .to_string_lossy()
+        .to_string();
+
+    let mac_proj = Path::new(&mac_home).join("Documents/projects/split-brain-app");
+    let remote_proj = Path::new(&remote_home).join("Documents/projects/split-brain-app");
+    fs::create_dir_all(&mac_proj).unwrap();
+    fs::create_dir_all(&remote_proj).unwrap();
+
+    let mac_agy = Path::new(&mac_home).join(".gemini/antigravity");
+    let remote_agy = Path::new(&remote_home).join(".gemini/antigravity");
+    fs::create_dir_all(&mac_agy).unwrap();
+    fs::create_dir_all(&remote_agy).unwrap();
+
+    let mac_uri = path_to_file_uri(&mac_proj);
+    let remote_uri = path_to_file_uri(&remote_proj);
+
+    // 1. cid_pull: Remote wins (50 steps @ older 2026-11-22) vs Local diverged (20 steps @ newer 2026-11-30)
+    let cid_pull = "55555555-aaaa-4bbb-8ccc-111111111111";
+    // 2. cid_push: Local wins (60 steps @ older 2026-11-20) vs Remote diverged (25 steps @ newer 2026-11-29)
+    let cid_push = "66666666-dddd-4eee-8fff-222222222222";
+
+    // Populate Local
+    {
+        let conn = Connection::open(mac_agy.join("conversation_summaries.db")).unwrap();
+        ensure_summary_db_schema(&conn).unwrap();
+        let blob_mac = create_proto_blob_with_uri(&mac_uri);
+
+        conn.execute(
+            "INSERT INTO conversation_summaries (conversation_id, title, step_count, last_modified_time, workspace_uris, parent_conversation_id, last_user_input_time, raw_summary)
+             VALUES (?1, 'Split Brain Pull', 20, '2026-11-30 10:00:00Z', ?2, '', '2026-11-30 10:00:00Z', ?3)",
+            params![cid_pull, format!("[\"{}\"]", mac_uri), blob_mac],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries (conversation_id, title, step_count, last_modified_time, workspace_uris, parent_conversation_id, last_user_input_time, raw_summary)
+             VALUES (?1, 'Split Brain Push', 60, '2026-11-20 10:00:00Z', ?2, '', '2026-11-20 10:00:00Z', ?3)",
+            params![cid_push, format!("[\"{}\"]", mac_uri), blob_mac],
+        )
+        .unwrap();
+
+        let mut pb = ProtobufSummariesMap::new();
+        pb.upsert(cid_pull.to_string(), blob_mac.clone());
+        pb.upsert(cid_push.to_string(), blob_mac);
+        pb.save_to_path(&mac_agy.join("agyhub_summaries_proto.pb"))
+            .unwrap();
+
+        let l_pull_db = mac_agy.join(format!("conversations/{}.db", cid_pull));
+        create_conversation_db_with_steps(&l_pull_db, &mac_uri, 20, "LOCAL_STALE_20");
+        let l_pull_logs = mac_agy.join(format!("brain/{}/.system_generated/logs", cid_pull));
+        fs::create_dir_all(&l_pull_logs).unwrap();
+        let l_pull_tr = l_pull_logs.join("transcript.jsonl");
+        fs::write(&l_pull_tr, b"{\"step\":20,\"origin\":\"local_stale_20\"}\n").unwrap();
+        fs::write(
+            mac_agy.join(format!("brain/{}/local_note.md", cid_pull)),
+            b"# Preserved local brain artifact\n",
+        )
+        .unwrap();
+        // Force losing local files to have a NEWER mtime (10s ago)
+        set_file_mtime_secs_ago(&l_pull_db, 10);
+        set_file_mtime_secs_ago(&l_pull_tr, 10);
+
+        let l_push_db = mac_agy.join(format!("conversations/{}.db", cid_push));
+        create_conversation_db_with_steps(&l_push_db, &mac_uri, 60, "LOCAL_WIN_60");
+        let l_push_logs = mac_agy.join(format!("brain/{}/.system_generated/logs", cid_push));
+        fs::create_dir_all(&l_push_logs).unwrap();
+        let l_push_tr = l_push_logs.join("transcript.jsonl");
+        fs::write(&l_push_tr, b"{\"step\":60,\"origin\":\"local_win_60\"}\n").unwrap();
+        // Force winning local files to have an OLDER mtime (7 days ago)
+        set_file_mtime_secs_ago(&l_push_db, 86_400 * 7);
+        set_file_mtime_secs_ago(&l_push_tr, 86_400 * 7);
+    }
+
+    // Populate Remote
+    {
+        let conn = Connection::open(remote_agy.join("conversation_summaries.db")).unwrap();
+        ensure_summary_db_schema(&conn).unwrap();
+        let blob_rt = create_proto_blob_with_uri(&remote_uri);
+
+        conn.execute(
+            "INSERT INTO conversation_summaries (conversation_id, title, step_count, last_modified_time, workspace_uris, parent_conversation_id, last_user_input_time, raw_summary)
+             VALUES (?1, 'Split Brain Pull', 50, '2026-11-22 10:00:00Z', ?2, '', '2026-11-22 10:00:00Z', ?3)",
+            params![cid_pull, format!("[\"{}\"]", remote_uri), blob_rt],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries (conversation_id, title, step_count, last_modified_time, workspace_uris, parent_conversation_id, last_user_input_time, raw_summary)
+             VALUES (?1, 'Split Brain Push', 25, '2026-11-29 10:00:00Z', ?2, '', '2026-11-29 10:00:00Z', ?3)",
+            params![cid_push, format!("[\"{}\"]", remote_uri), blob_rt],
+        )
+        .unwrap();
+
+        let mut pb = ProtobufSummariesMap::new();
+        pb.upsert(cid_pull.to_string(), blob_rt.clone());
+        pb.upsert(cid_push.to_string(), blob_rt);
+        pb.save_to_path(&remote_agy.join("agyhub_summaries_proto.pb"))
+            .unwrap();
+
+        let r_pull_db = remote_agy.join(format!("conversations/{}.db", cid_pull));
+        create_conversation_db_with_steps(&r_pull_db, &remote_uri, 50, "REMOTE_WIN_50");
+        let r_pull_logs = remote_agy.join(format!("brain/{}/.system_generated/logs", cid_pull));
+        fs::create_dir_all(&r_pull_logs).unwrap();
+        let r_pull_tr = r_pull_logs.join("transcript.jsonl");
+        fs::write(&r_pull_tr, b"{\"step\":50,\"origin\":\"remote_win_50\"}\n").unwrap();
+        // Force winning remote files to have an OLDER mtime (7 days ago)
+        set_file_mtime_secs_ago(&r_pull_db, 86_400 * 7);
+        set_file_mtime_secs_ago(&r_pull_tr, 86_400 * 7);
+
+        let r_push_db = remote_agy.join(format!("conversations/{}.db", cid_push));
+        create_conversation_db_with_steps(&r_push_db, &remote_uri, 25, "REMOTE_STALE_25");
+        let r_push_logs = remote_agy.join(format!("brain/{}/.system_generated/logs", cid_push));
+        fs::create_dir_all(&r_push_logs).unwrap();
+        let r_push_tr = r_push_logs.join("transcript.jsonl");
+        fs::write(&r_push_tr, b"{\"step\":25,\"origin\":\"remote_stale_25\"}\n").unwrap();
+        // Force losing remote files to have a NEWER mtime (10s ago)
+        set_file_mtime_secs_ago(&r_push_db, 10);
+        set_file_mtime_secs_ago(&r_push_tr, 10);
+    }
+
+    let config = EngineConfig {
+        mode: SyncMode::Sync,
+        project_path: mac_proj.clone(),
+        local_home: mac_home.clone(),
+        local_gemini_dir: Path::new(&mac_home).join(".gemini"),
+        selected_harnesses: vec![HarnessKind::Agy20],
+        endpoint: Some(RemoteEndpoint::LocalRoot {
+            root_home: Path::new(&remote_home).to_path_buf(),
+        }),
+        no_remap: false,
+        deep_remap: false,
+        dry_run: false,
+        delete: false,
+        include_build_dirs: false,
+        extra_excludes: vec![],
+    };
+
+    let report = run_engine(&config).unwrap();
+    assert!(report.pulled_cids.contains(cid_pull));
+    assert!(report.pushed_cids.contains(cid_push));
+
+    // Verify PULL split-brain: Local DB overwritten with Remote's authoritative 50-step DB & remapped
+    let l_pull_db = mac_agy.join(format!("conversations/{}.db", cid_pull));
+    let (l_pull_count, l_pull_marker) = count_db_steps_and_marker(&l_pull_db);
+    assert_eq!(l_pull_count, 50, "Authoritative Remote DB must overwrite newer-mtime stale Local DB");
+    assert_eq!(l_pull_marker, "REMOTE_WIN_50");
+    let l_pull_meta = String::from_utf8_lossy(&read_trajectory_metadata_blob(&l_pull_db)).to_string();
+    assert!(l_pull_meta.contains(&mac_uri));
+    assert!(!l_pull_meta.contains(&remote_uri));
+
+    // Verify Local transcript matches winning Remote transcript while preserving extra local brain artifact
+    let l_pull_tr = fs::read_to_string(
+        mac_agy.join(format!("brain/{}/.system_generated/logs/transcript.jsonl", cid_pull)),
+    )
+    .unwrap();
+    assert!(l_pull_tr.contains("remote_win_50"));
+    assert!(mac_agy.join(format!("brain/{}/local_note.md", cid_pull)).is_file());
+
+    // Verify Local split-brain backup preserved the losing 20-step DB and transcript
+    let l_bk_root = mac_agy.join(".sync_backups");
+    let l_sb_dir = fs::read_dir(&l_bk_root)
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with("split_brain_"))
+        .expect("Expected split_brain_* backup dir on Local")
+        .path()
+        .join(cid_pull);
+    let (l_bk_count, l_bk_marker) = count_db_steps_and_marker(&l_sb_dir.join(format!("{}.db", cid_pull)));
+    assert_eq!(l_bk_count, 20);
+    assert_eq!(l_bk_marker, "LOCAL_STALE_20");
+    assert!(
+        fs::read_to_string(l_sb_dir.join("transcript.jsonl"))
+            .unwrap()
+            .contains("local_stale_20")
+    );
+
+    // Verify PUSH split-brain: Remote DB overwritten with Local's authoritative 60-step DB & remapped
+    let r_push_db = remote_agy.join(format!("conversations/{}.db", cid_push));
+    let (r_push_count, r_push_marker) = count_db_steps_and_marker(&r_push_db);
+    assert_eq!(r_push_count, 60, "Authoritative Local DB must overwrite newer-mtime stale Remote DB");
+    assert_eq!(r_push_marker, "LOCAL_WIN_60");
+    let r_push_meta = String::from_utf8_lossy(&read_trajectory_metadata_blob(&r_push_db)).to_string();
+    assert!(r_push_meta.contains(&remote_uri));
+    assert!(!r_push_meta.contains(&mac_uri));
+
+    let r_push_tr = fs::read_to_string(
+        remote_agy.join(format!("brain/{}/.system_generated/logs/transcript.jsonl", cid_push)),
+    )
+    .unwrap();
+    assert!(r_push_tr.contains("local_win_60"));
+
+    // Verify Remote split-brain backup preserved the losing 25-step DB and transcript
+    let r_bk_root = remote_agy.join(".sync_backups");
+    let r_sb_dir = fs::read_dir(&r_bk_root)
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with("split_brain_"))
+        .expect("Expected split_brain_* backup dir on Remote")
+        .path()
+        .join(cid_push);
+    let (r_bk_count, r_bk_marker) = count_db_steps_and_marker(&r_sb_dir.join(format!("{}.db", cid_push)));
+    assert_eq!(r_bk_count, 25);
+    assert_eq!(r_bk_marker, "REMOTE_STALE_25");
+    assert!(
+        fs::read_to_string(r_sb_dir.join("transcript.jsonl"))
+            .unwrap()
+            .contains("remote_stale_25")
+    );
+}
+
+#[test]
+fn test_global_catalog_instructions_symlinks_and_rules() {
+    use agy_sync::catalog::{
+        build_catalog_plan, execute_catalog_action, scan_catalog_at_home, CatalogAction,
+        CatalogCategory, CatalogDiffStatus,
+    };
+    use agy_sync::transport::probe_remote;
+    use std::collections::BTreeSet;
+
+    let tmp = TempDir::new().unwrap();
+    let local_home = tmp.path().join("Users/dev");
+    let remote_home = tmp.path().join("home/dev");
+    fs::create_dir_all(local_home.join(".gemini/config/rules")).unwrap();
+    fs::create_dir_all(remote_home.join(".agents")).unwrap();
+    fs::create_dir_all(remote_home.join(".gemini/config/rules")).unwrap();
+
+    // Local has standalone regular `.gemini/GEMINI.md` (older) and a local-only rule
+    let local_gemini_md = local_home.join(".gemini/GEMINI.md");
+    fs::write(
+        &local_gemini_md,
+        format!("# Legacy Local Instructions\nHome: {}\n", local_home.display()),
+    )
+    .unwrap();
+    set_file_mtime_secs_ago(&local_gemini_md, 86_400 * 5);
+    fs::write(
+        local_home.join(".gemini/config/rules/local_diagrams.md"),
+        format!("# Local Diagrams\nTools: {}/bin\n", local_home.display()),
+    )
+    .unwrap();
+
+    // Remote has canonical `.agents/AGENTS.md` (newer) + symlinks `.gemini/AGENTS.md` & `.gemini/GEMINI.md`
+    let remote_agents_md = remote_home.join(".agents/AGENTS.md");
+    fs::write(
+        &remote_agents_md,
+        format!("# Unified Global Instructions\nWorkspace: {}/work\n", remote_home.display()),
+    )
+    .unwrap();
+    set_file_mtime_secs_ago(&remote_agents_md, 60);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&remote_agents_md, remote_home.join(".gemini/AGENTS.md"))
+            .unwrap();
+        std::os::unix::fs::symlink(&remote_agents_md, remote_home.join(".gemini/GEMINI.md"))
+            .unwrap();
+    }
+    fs::write(
+        remote_home.join(".gemini/config/rules/concise_style.md"),
+        format!("# Concise Style\nRef: {}/docs\n", remote_home.display()),
+    )
+    .unwrap();
+
+    let cats = CatalogCategory::parse_filter_list(&[
+        "instructions".to_string(),
+        "rules".to_string(),
+    ])
+    .unwrap();
+    let l_items = scan_catalog_at_home(&local_home, &cats).unwrap();
+    let r_items = scan_catalog_at_home(&remote_home, &cats).unwrap();
+
+    let plan = build_catalog_plan(
+        &l_items,
+        &r_items,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        false,
+    );
+
+    let instr = plan
+        .iter()
+        .find(|e| e.category == CatalogCategory::Instruction && e.name == "global-instructions")
+        .expect("Expected global-instructions entry");
+    assert_eq!(instr.status, CatalogDiffStatus::RemoteNewer);
+    assert_eq!(instr.suggested_action, CatalogAction::KeepRemotePull);
+
+    let r_rule = plan
+        .iter()
+        .find(|e| e.category == CatalogCategory::Rule && e.name == "concise_style.md")
+        .expect("Expected concise_style.md rule entry");
+    assert_eq!(r_rule.status, CatalogDiffStatus::OnlyRemote);
+    assert_eq!(r_rule.suggested_action, CatalogAction::KeepRemotePull);
+
+    let l_rule = plan
+        .iter()
+        .find(|e| e.category == CatalogCategory::Rule && e.name == "local_diagrams.md")
+        .expect("Expected local_diagrams.md rule entry");
+    assert_eq!(l_rule.status, CatalogDiffStatus::OnlyLocal);
+    assert_eq!(l_rule.suggested_action, CatalogAction::KeepLocalPush);
+
+    let ep = RemoteEndpoint::LocalRoot {
+        root_home: remote_home.clone(),
+    };
+    let probe = probe_remote(&ep, &local_home.to_string_lossy(), &local_home).unwrap();
+
+    execute_catalog_action(instr, CatalogAction::KeepRemotePull, &local_home, &probe, false)
+        .unwrap();
+    execute_catalog_action(r_rule, CatalogAction::KeepRemotePull, &local_home, &probe, false)
+        .unwrap();
+    execute_catalog_action(l_rule, CatalogAction::KeepLocalPush, &local_home, &probe, false)
+        .unwrap();
+
+    // Verify canonical `.agents/AGENTS.md` pulled & remapped on Local
+    let pulled_agents = fs::read_to_string(local_home.join(".agents/AGENTS.md")).unwrap();
+    assert!(pulled_agents.contains(&local_home.display().to_string()));
+    assert!(!pulled_agents.contains(&remote_home.display().to_string()));
+
+    // Verify portable symlinks created on Local pointing to Local's `.agents/AGENTS.md`
+    #[cfg(unix)]
+    {
+        for alias in [".gemini/AGENTS.md", ".gemini/GEMINI.md"] {
+            let link_path = local_home.join(alias);
+            assert!(
+                fs::symlink_metadata(&link_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "{} must be a symlink",
+                alias
+            );
+            assert_eq!(
+                fs::read_link(&link_path).unwrap(),
+                local_home.join(".agents/AGENTS.md")
+            );
+        }
+    }
+
+    // Verify old standalone `.gemini/GEMINI.md` was backed up before symlinking
+    let bk_parent = local_home.join(".gemini/.sync_backups");
+    let instr_bk = fs::read_dir(&bk_parent)
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with("instructions_"))
+        .expect("Expected instructions_* backup dir for replaced standalone GEMINI.md")
+        .path()
+        .join("GEMINI.md");
+    assert!(
+        fs::read_to_string(&instr_bk)
+            .unwrap()
+            .contains("Legacy Local Instructions")
+    );
+
+    // Verify rules remapped on both sides
+    let l_concise =
+        fs::read_to_string(local_home.join(".gemini/config/rules/concise_style.md")).unwrap();
+    assert!(l_concise.contains(&local_home.display().to_string()));
+    assert!(!l_concise.contains(&remote_home.display().to_string()));
+
+    let r_diag =
+        fs::read_to_string(remote_home.join(".gemini/config/rules/local_diagrams.md")).unwrap();
+    assert!(r_diag.contains(&remote_home.display().to_string()));
+    assert!(!r_diag.contains(&local_home.display().to_string()));
+
+    // Re-scan must report all three items as Identical
+    let l_after = scan_catalog_at_home(&local_home, &cats).unwrap();
+    let r_after = scan_catalog_at_home(&remote_home, &cats).unwrap();
+    let plan_after = build_catalog_plan(
+        &l_after,
+        &r_after,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        false,
+    );
+    assert_eq!(plan_after.len(), 3);
+    for entry in &plan_after {
+        assert_eq!(
+            entry.status,
+            CatalogDiffStatus::Identical,
+            "Expected {} to be Identical after reconciliation",
+            entry.name
+        );
+    }
+}

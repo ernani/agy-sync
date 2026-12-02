@@ -10,12 +10,14 @@ use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
 use std::process::Command;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Categories of global customizations discovered across `$HOME/.gemini` and `$HOME/.agents`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CatalogCategory {
+    Instruction,
+    Rule,
     Skill,
     Plugin,
     Extension,
@@ -25,6 +27,8 @@ pub enum CatalogCategory {
 impl CatalogCategory {
     pub fn label(&self) -> &'static str {
         match self {
+            CatalogCategory::Instruction => "Instruction",
+            CatalogCategory::Rule => "Rule",
             CatalogCategory::Skill => "Skill",
             CatalogCategory::Plugin => "Plugin",
             CatalogCategory::Extension => "Extension",
@@ -34,6 +38,10 @@ impl CatalogCategory {
 
     pub fn plural_title(&self) -> &'static str {
         match self {
+            CatalogCategory::Instruction => {
+                "Global Instructions (~/.agents/AGENTS.md & ~/.gemini/{AGENTS,GEMINI}.md)"
+            }
+            CatalogCategory::Rule => "Global Rules (~/.gemini/config/rules)",
             CatalogCategory::Skill => "Global Skills (~/.agents/skills & ~/.gemini/config/skills)",
             CatalogCategory::Plugin => "Global Plugins (~/.gemini/config/plugins)",
             CatalogCategory::Extension => "Global Extensions (~/.gemini/extensions)",
@@ -44,6 +52,8 @@ impl CatalogCategory {
     pub fn parse_filter_list(raw: &[String]) -> Result<BTreeSet<CatalogCategory>> {
         let mut set = BTreeSet::new();
         if raw.is_empty() {
+            set.insert(CatalogCategory::Instruction);
+            set.insert(CatalogCategory::Rule);
             set.insert(CatalogCategory::Skill);
             set.insert(CatalogCategory::Plugin);
             set.insert(CatalogCategory::Extension);
@@ -58,10 +68,18 @@ impl CatalogCategory {
                 }
                 match p.as_str() {
                     "all" => {
+                        set.insert(CatalogCategory::Instruction);
+                        set.insert(CatalogCategory::Rule);
                         set.insert(CatalogCategory::Skill);
                         set.insert(CatalogCategory::Plugin);
                         set.insert(CatalogCategory::Extension);
                         set.insert(CatalogCategory::Agent);
+                    }
+                    "instruction" | "instructions" | "agents.md" | "gemini.md" => {
+                        set.insert(CatalogCategory::Instruction);
+                    }
+                    "rule" | "rules" => {
+                        set.insert(CatalogCategory::Rule);
                     }
                     "skill" | "skills" => {
                         set.insert(CatalogCategory::Skill);
@@ -76,7 +94,7 @@ impl CatalogCategory {
                         set.insert(CatalogCategory::Agent);
                     }
                     other => bail!(
-                        "Unknown catalog kind '{}'. Valid values: skills, plugins, extensions, agents, all",
+                        "Unknown catalog kind '{}'. Valid values: instructions, rules, skills, plugins, extensions, agents, all",
                         other
                     ),
                 }
@@ -678,6 +696,74 @@ pub fn scan_catalog_at_home(
 ) -> Result<Vec<CatalogItemMeta>> {
     let mut items = Vec::new();
 
+    // 0. Global Instructions: canonical `.agents/AGENTS.md` (with `.gemini/{AGENTS,GEMINI}.md` symlinks),
+    // falling back to standalone `.gemini/AGENTS.md` or `.gemini/GEMINI.md`.
+    if categories.contains(&CatalogCategory::Instruction) {
+        let mut chosen_rel: Option<&str> = None;
+        for cand in [".agents/AGENTS.md", ".gemini/AGENTS.md", ".gemini/GEMINI.md"] {
+            if home_dir.join(cand).is_file() {
+                chosen_rel = Some(cand);
+                break;
+            }
+        }
+        if let Some(rel) = chosen_rel {
+            let mut alias_links = Vec::new();
+            for alias in [".gemini/AGENTS.md", ".gemini/GEMINI.md"] {
+                if alias != rel {
+                    let alias_p = home_dir.join(alias);
+                    if let Ok(sm) = fs::symlink_metadata(&alias_p) {
+                        if sm.file_type().is_symlink() {
+                            alias_links.push(alias.to_string());
+                        }
+                    }
+                }
+            }
+            if rel == ".agents/AGENTS.md" && alias_links.is_empty() {
+                alias_links.push(".gemini/AGENTS.md".to_string());
+                alias_links.push(".gemini/GEMINI.md".to_string());
+            }
+            if let Some(meta) = build_item_meta(
+                home_dir,
+                CatalogCategory::Instruction,
+                "global-instructions",
+                rel,
+                alias_links,
+            ) {
+                items.push(meta);
+            }
+        }
+    }
+
+    // 0b. Global Rules: `.gemini/config/rules/*.md`
+    if categories.contains(&CatalogCategory::Rule) {
+        let rules_dir = home_dir.join(".gemini/config/rules");
+        if let Ok(entries) = fs::read_dir(&rules_dir) {
+            let mut sorted: Vec<_> = entries.flatten().collect();
+            sorted.sort_by_key(|e| e.file_name());
+            for entry in sorted {
+                let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
+                    continue;
+                };
+                if name.starts_with('.') || !name.ends_with(".md") {
+                    continue;
+                }
+                let p = entry.path();
+                if p.is_file() {
+                    let rel = format!(".gemini/config/rules/{}", name);
+                    if let Some(meta) = build_item_meta(
+                        home_dir,
+                        CatalogCategory::Rule,
+                        &name,
+                        &rel,
+                        Vec::new(),
+                    ) {
+                        items.push(meta);
+                    }
+                }
+            }
+        }
+    }
+
     // 1. Skills: primary store `.agents/skills/<name>`, plus standalone dirs in `.gemini/config/skills` & `.gemini/skills`
     if categories.contains(&CatalogCategory::Skill) {
         let mut skill_links_by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -844,6 +930,8 @@ pub fn scan_remote_catalog(
             Ok((items, root_dirs))
         }
         RemoteEndpoint::Ssh { .. } => {
+            let want_instr = categories.contains(&CatalogCategory::Instruction);
+            let want_rule = categories.contains(&CatalogCategory::Rule);
             let want_skill = categories.contains(&CatalogCategory::Skill);
             let want_plugin = categories.contains(&CatalogCategory::Plugin);
             let want_ext = categories.contains(&CatalogCategory::Extension);
@@ -859,6 +947,8 @@ SKIP_DIRS = {{".git", "node_modules", ".venv", "venv", "__pycache__", "target", 
 STD_ROOTS = {{"usr","bin","sbin","etc","var","tmp","opt","dev","proc","sys","lib","lib64","home","Users","Applications","Library","System","private","Volumes","mnt","run","srv","media"}}
 TEXT_EXTS = (".md",".json",".py",".ts",".js",".mjs",".cjs",".sh",".toml",".yaml",".yml",".txt")
 
+want_instr = {wi}
+want_rule = {wr}
 want_skill = {ws}
 want_plugin = {wp}
 want_ext = {we}
@@ -1004,6 +1094,34 @@ def build_meta(cat, name, rel_path, skill_links):
     }}
 
 items = []
+if want_instr:
+    chosen = None
+    for cand in [".agents/AGENTS.md", ".gemini/AGENTS.md", ".gemini/GEMINI.md"]:
+        if os.path.isfile(os.path.join(home, cand)):
+            chosen = cand
+            break
+    if chosen:
+        alias_links = []
+        for al in [".gemini/AGENTS.md", ".gemini/GEMINI.md"]:
+            if al != chosen and os.path.islink(os.path.join(home, al)):
+                alias_links.append(al)
+        if chosen == ".agents/AGENTS.md" and not alias_links:
+            alias_links = [".gemini/AGENTS.md", ".gemini/GEMINI.md"]
+        m = build_meta("instruction", "global-instructions", chosen, alias_links)
+        if m:
+            items.append(m)
+
+if want_rule:
+    p = os.path.join(home, ".gemini/config/rules")
+    if os.path.isdir(p):
+        for n in sorted(os.listdir(p)):
+            if not n.startswith(".") and n.endswith(".md"):
+                fp = os.path.join(p, n)
+                if os.path.isfile(fp):
+                    m = build_meta("rule", n, f".gemini/config/rules/{{n}}", [])
+                    if m:
+                        items.append(m)
+
 if want_skill:
     links_by_name = {{}}
     standalone = {{}}
@@ -1073,6 +1191,8 @@ if want_agent:
 top_roots = sorted(["/" + d for d in os.listdir("/") if os.path.isdir("/" + d)])
 print(json.dumps({{"items": items, "top_roots": top_roots}}))
 PY"#,
+                wi = if want_instr { "True" } else { "False" },
+                wr = if want_rule { "True" } else { "False" },
                 ws = if want_skill { "True" } else { "False" },
                 wp = if want_plugin { "True" } else { "False" },
                 we = if want_ext { "True" } else { "False" },
@@ -1435,6 +1555,8 @@ pub fn print_catalog_plan(
     println!("================================================================================");
 
     for cat in [
+        CatalogCategory::Instruction,
+        CatalogCategory::Rule,
         CatalogCategory::Skill,
         CatalogCategory::Plugin,
         CatalogCategory::Extension,
@@ -1578,6 +1700,62 @@ fn remove_local_path_verbose(target: &Path) -> Result<()> {
     Ok(())
 }
 
+fn backup_regular_file_before_symlink(home_dir: &Path, link_rel: &str) {
+    let link_full = home_dir.join(link_rel);
+    let Ok(meta) = fs::symlink_metadata(&link_full) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return;
+    }
+    let epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let fname = link_full
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("backup.md");
+    let backup_dir = home_dir.join(format!(".gemini/.sync_backups/instructions_{}", epoch));
+    if fs::create_dir_all(&backup_dir).is_ok() {
+        let backup_dst = backup_dir.join(fname);
+        if fs::copy(&link_full, &backup_dst).is_ok() {
+            println!(
+                "    [BACKUP] Preserved regular file '{}' -> '{}' before symlinking",
+                link_rel,
+                backup_dst.display()
+            );
+        }
+    }
+}
+
+fn resolve_instruction_target_rel(src_rel: &str, counterpart_rel: Option<&str>) -> String {
+    if src_rel == ".agents/AGENTS.md" || counterpart_rel == Some(".agents/AGENTS.md") {
+        ".agents/AGENTS.md".to_string()
+    } else {
+        src_rel.to_string()
+    }
+}
+
+fn instruction_alias_links(src_links: &[String], target_rel: &str) -> Vec<String> {
+    if target_rel != ".agents/AGENTS.md" {
+        return src_links
+            .iter()
+            .filter(|l| l.as_str() != target_rel)
+            .cloned()
+            .collect();
+    }
+    let mut out = BTreeSet::new();
+    for l in src_links {
+        if l != target_rel {
+            out.insert(l.clone());
+        }
+    }
+    out.insert(".gemini/AGENTS.md".to_string());
+    out.insert(".gemini/GEMINI.md".to_string());
+    out.into_iter().collect()
+}
+
 fn create_skill_symlink_local(home_dir: &Path, link_rel: &str, canonical_rel: &str) {
     let link_full = home_dir.join(link_rel);
     let canonical_full = home_dir.join(canonical_rel);
@@ -1636,18 +1814,26 @@ pub fn execute_catalog_action(
             let Some(ref l) = entry.local else {
                 return Ok(());
             };
+            let target_rel = if entry.category == CatalogCategory::Instruction {
+                resolve_instruction_target_rel(
+                    &l.rel_home_path,
+                    entry.remote.as_ref().map(|r| r.rel_home_path.as_str()),
+                )
+            } else {
+                l.rel_home_path.clone()
+            };
             println!(
                 "  [PUSH A -> B] {} '{}' ({})",
                 entry.category.label(),
                 entry.name,
-                l.rel_home_path
+                target_rel
             );
             if dry_run {
                 return Ok(());
             }
 
             let stage_tmp = tempfile::TempDir::new()?;
-            let staged_item = stage_tmp.path().join(&l.rel_home_path);
+            let staged_item = stage_tmp.path().join(&target_rel);
             copy_and_remap_dir_or_file(
                 &local_home.join(&l.rel_home_path),
                 &staged_item,
@@ -1657,7 +1843,7 @@ pub fn execute_catalog_action(
 
             match &probe.endpoint {
                 RemoteEndpoint::LocalRoot { root_home } => {
-                    let dst = root_home.join(&l.rel_home_path);
+                    let dst = root_home.join(&target_rel);
                     if fs::symlink_metadata(&dst).is_ok() {
                         remove_local_path_verbose(&dst)?;
                     }
@@ -1667,20 +1853,25 @@ pub fn execute_catalog_action(
                         &probe.remote_home,
                         &probe.remote_home,
                     )?;
-                    if entry.category == CatalogCategory::Skill {
+                    if entry.category == CatalogCategory::Instruction {
+                        for lr in instruction_alias_links(&l.skill_symlink_rels, &target_rel) {
+                            backup_regular_file_before_symlink(root_home, &lr);
+                            create_skill_symlink_local(root_home, &lr, &target_rel);
+                        }
+                    } else if entry.category == CatalogCategory::Skill {
                         let mut links = l.skill_symlink_rels.clone();
-                        if links.is_empty() && l.rel_home_path.starts_with(".agents/skills/") {
+                        if links.is_empty() && target_rel.starts_with(".agents/skills/") {
                             links.push(format!(".gemini/config/skills/{}", entry.name));
                         }
                         for lr in links {
-                            create_skill_symlink_local(root_home, &lr, &l.rel_home_path);
+                            create_skill_symlink_local(root_home, &lr, &target_rel);
                         }
                     } else if entry.category == CatalogCategory::Extension {
                         ensure_extension_enabled_local(root_home, &entry.name);
                     }
                 }
                 RemoteEndpoint::Ssh { .. } => {
-                    let remote_dst = format!("{}/{}", probe.remote_home, l.rel_home_path);
+                    let remote_dst = format!("{}/{}", probe.remote_home, target_rel);
                     let r_dst_q = shell_quote(&remote_dst);
                     let prep = format!(
                         "rm -rfv {rd} >/dev/null 2>&1 || true; mkdir -p $(dirname {rd})",
@@ -1688,7 +1879,7 @@ pub fn execute_catalog_action(
                     );
                     run_remote_script(&probe.endpoint, &prep)?;
 
-                    let rels = vec![l.rel_home_path.clone()];
+                    let rels = vec![target_rel.clone()];
                     let skip_vec: Vec<String> = SKIP_DIRS.iter().map(|s| s.to_string()).collect();
                     if should_use_tar_transport() {
                         tar_push_paths(
@@ -1728,13 +1919,34 @@ pub fn execute_catalog_action(
                         }
                     }
 
-                    if entry.category == CatalogCategory::Skill {
+                    if entry.category == CatalogCategory::Instruction {
+                        let epoch = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let bk_dir = format!(
+                            "{}/.gemini/.sync_backups/instructions_{}",
+                            probe.remote_home, epoch
+                        );
+                        let bk_q = shell_quote(&bk_dir);
+                        for lr in instruction_alias_links(&l.skill_symlink_rels, &target_rel) {
+                            let link_abs = format!("{}/{}", probe.remote_home, lr);
+                            let link_q = shell_quote(&link_abs);
+                            let sym_cmd = format!(
+                                "mkdir -p $(dirname {lq}); if [ -f {lq} ] && [ ! -L {lq} ]; then mkdir -p {bk} && cp -f {lq} {bk}/$(basename {lq}); fi; rm -rfv {lq} >/dev/null 2>&1 || true; ln -s {rd} {lq}",
+                                lq = link_q,
+                                bk = bk_q,
+                                rd = r_dst_q
+                            );
+                            let _ = run_remote_script(&probe.endpoint, &sym_cmd);
+                        }
+                    } else if entry.category == CatalogCategory::Skill {
                         let mut links = l.skill_symlink_rels.clone();
-                        if links.is_empty() && l.rel_home_path.starts_with(".agents/skills/") {
+                        if links.is_empty() && target_rel.starts_with(".agents/skills/") {
                             links.push(format!(".gemini/config/skills/{}", entry.name));
                         }
                         for lr in links {
-                            if lr != l.rel_home_path {
+                            if lr != target_rel {
                                 let link_abs = format!("{}/{}", probe.remote_home, lr);
                                 let link_q = shell_quote(&link_abs);
                                 let sym_cmd = format!(
@@ -1753,11 +1965,19 @@ pub fn execute_catalog_action(
             let Some(ref r) = entry.remote else {
                 return Ok(());
             };
+            let target_rel = if entry.category == CatalogCategory::Instruction {
+                resolve_instruction_target_rel(
+                    &r.rel_home_path,
+                    entry.local.as_ref().map(|l| l.rel_home_path.as_str()),
+                )
+            } else {
+                r.rel_home_path.clone()
+            };
             println!(
                 "  [PULL B -> A] {} '{}' ({})",
                 entry.category.label(),
                 entry.name,
-                r.rel_home_path
+                target_rel
             );
             if dry_run {
                 return Ok(());
@@ -1789,20 +2009,25 @@ pub fn execute_catalog_action(
             }
 
             let pulled_src = stage_tmp.path().join(&r.rel_home_path);
-            let local_dst = local_home.join(&r.rel_home_path);
+            let local_dst = local_home.join(&target_rel);
             if fs::symlink_metadata(&local_dst).is_ok() {
                 remove_local_path_verbose(&local_dst)?;
             }
             copy_and_remap_dir_or_file(&pulled_src, &local_dst, &probe.remote_home, &local_home_str)?;
 
-            if entry.category == CatalogCategory::Skill {
+            if entry.category == CatalogCategory::Instruction {
+                for lr in instruction_alias_links(&r.skill_symlink_rels, &target_rel) {
+                    backup_regular_file_before_symlink(local_home, &lr);
+                    create_skill_symlink_local(local_home, &lr, &target_rel);
+                }
+            } else if entry.category == CatalogCategory::Skill {
                 let mut links = r.skill_symlink_rels.clone();
-                if links.is_empty() && r.rel_home_path.starts_with(".agents/skills/") {
+                if links.is_empty() && target_rel.starts_with(".agents/skills/") {
                     links.push(format!(".gemini/skills/{}", entry.name));
                     links.push(format!(".gemini/config/skills/{}", entry.name));
                 }
                 for lr in links {
-                    create_skill_symlink_local(local_home, &lr, &r.rel_home_path);
+                    create_skill_symlink_local(local_home, &lr, &target_rel);
                 }
             } else if entry.category == CatalogCategory::Extension {
                 ensure_extension_enabled_local(local_home, &entry.name);
@@ -1887,11 +2112,11 @@ pub fn run_catalog_command(
     let local_home_str = local_home.to_string_lossy().to_string();
     let probe = probe_remote(endpoint, &local_home_str, local_home)?;
 
-    println!("==> [1/3] Scanning Local global skills, plugins, extensions & agents ...");
+    println!("==> [1/3] Scanning Local global instructions, rules, skills, plugins, extensions & agents ...");
     let local_items = scan_catalog_at_home(local_home, categories)?;
 
     println!(
-        "==> [2/3] Scanning Remote global skills, plugins, extensions & agents on '{}' ...",
+        "==> [2/3] Scanning Remote global instructions, rules, skills, plugins, extensions & agents on '{}' ...",
         probe.endpoint.display_label()
     );
     let (remote_items, remote_top_roots) = scan_remote_catalog(&probe, categories)?;
@@ -1924,7 +2149,7 @@ pub fn run_catalog_command(
         .collect();
 
     if actionable.is_empty() {
-        println!(" All selected global skills, plugins, extensions, and agents are in sync!");
+        println!(" All selected global instructions, rules, skills, plugins, extensions, and agents are in sync!");
         return Ok(());
     }
 

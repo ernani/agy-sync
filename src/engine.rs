@@ -17,14 +17,15 @@ use crate::transport::{
     ensure_sufficient_fd_limit, probe_remote, push_staged_remote_harness_index,
     reload_remote_agent_services_if_present, remote_checkpoint_or_clean_harness_wals,
     remote_purge_sessions_and_workspace, rsync_harness_relative_paths, rsync_workspace_dir,
-    stage_remote_gemini_metadata, stage_remote_harness_index, RemoteEndpoint, RemoteProbe,
-    RsyncTransferOpts,
+    run_remote_script, shell_quote, stage_remote_gemini_metadata, stage_remote_harness_index,
+    RemoteEndpoint, RemoteProbe, RsyncTransferOpts,
 };
 use anyhow::{bail, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
 fn log_progress(msg: &str) {
@@ -366,6 +367,175 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Returns true if `rel` is an authoritative per-session binary state file (`conversations/*.db`,
+/// `implicit/*.pb`, `context_state/*`) whose winning side is determined by `step_count` rather
+/// than filesystem mtime, so it must overwrite the losing side without `rsync -u`.
+pub fn is_authoritative_session_state_path(rel: &str) -> bool {
+    rel.starts_with("conversations/")
+        || rel.starts_with("implicit/")
+        || rel.starts_with("context_state/")
+}
+
+/// Saves a timestamped backup of a losing local session's `.db` and transcript logs before an
+/// authoritative overwrite in a split-brain divergence (`winner.steps > loser.steps && loser.mtime > winner.mtime`),
+/// and removes the backed-up losing transcript logs so the subsequent incremental `brain/` pass
+/// pulls the winning transcripts cleanly.
+fn backup_local_split_brain_session(harness_dir: &Path, cid: &str) -> Result<Option<PathBuf>> {
+    let db_path = harness_dir
+        .join("conversations")
+        .join(format!("{}.db", cid));
+    let logs_dir = harness_dir
+        .join("brain")
+        .join(cid)
+        .join(".system_generated")
+        .join("logs");
+    let t_compact = logs_dir.join("transcript.jsonl");
+    let t_full = logs_dir.join("transcript_full.jsonl");
+
+    if !db_path.is_file() && !t_compact.is_file() && !t_full.is_file() {
+        return Ok(None);
+    }
+
+    let epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let backup_dir = harness_dir
+        .join(".sync_backups")
+        .join(format!("split_brain_{}", epoch))
+        .join(cid);
+    fs::create_dir_all(&backup_dir)?;
+
+    for ext in ["db", "db-wal", "db-shm"] {
+        let src = harness_dir
+            .join("conversations")
+            .join(format!("{}.{}", cid, ext));
+        if src.is_file() {
+            let _ = fs::copy(&src, backup_dir.join(format!("{}.{}", cid, ext)));
+        }
+    }
+    for (name, src) in [
+        ("transcript.jsonl", &t_compact),
+        ("transcript_full.jsonl", &t_full),
+    ] {
+        if src.is_file() {
+            let _ = fs::copy(src, backup_dir.join(name));
+            let _ = fs::remove_file(src);
+        }
+    }
+
+    Ok(Some(backup_dir))
+}
+
+/// Saves a timestamped backup of a losing remote session's `.db` and transcript logs before an
+/// authoritative push overwrite in a split-brain divergence.
+fn backup_remote_split_brain_session(probe: &RemoteProbe, subdir: &str, cid: &str) -> Result<()> {
+    match &probe.endpoint {
+        RemoteEndpoint::LocalRoot { root_home } => {
+            let remote_harness = root_home.join(".gemini").join(subdir);
+            let _ = backup_local_split_brain_session(&remote_harness, cid)?;
+            Ok(())
+        }
+        RemoteEndpoint::Ssh { .. } => {
+            let remote_harness = probe.remote_harness_dir(subdir);
+            let epoch = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let h_q = shell_quote(&remote_harness);
+            let c_q = shell_quote(cid);
+            let script = format!(
+                "H={h}; C={c}; B=\"$H/.sync_backups/split_brain_{ep}/$C\"; \
+                 mkdir -p \"$B\"; \
+                 for ext in db db-wal db-shm; do \
+                   [ -f \"$H/conversations/$C.$ext\" ] && cp -p \"$H/conversations/$C.$ext\" \"$B/$C.$ext\" || true; \
+                 done; \
+                 for f in transcript.jsonl transcript_full.jsonl; do \
+                   P=\"$H/brain/$C/.system_generated/logs/$f\"; \
+                   if [ -f \"$P\" ]; then cp -p \"$P\" \"$B/$f\" && rm -fv \"$P\" >/dev/null 2>&1 || true; fi; \
+                 done",
+                h = h_q,
+                c = c_q,
+                ep = epoch
+            );
+            let _ = run_remote_script(&probe.endpoint, &script);
+            Ok(())
+        }
+    }
+}
+
+/// Pushes a batch of relative paths from `local_harness_dir` to Remote, staging and remapping
+/// files in a temporary directory when `$HOME` remapping is active.
+#[allow(clippy::too_many_arguments)]
+fn push_harness_path_batch(
+    probe: &RemoteProbe,
+    subdir: &str,
+    local_harness_dir: &Path,
+    staging_gemini_root: &Path,
+    stage_label: &str,
+    push_paths: &[String],
+    stage_cids: &BTreeSet<String>,
+    local_home: &str,
+    remap_enabled: bool,
+    deep_remap: bool,
+    update_only: bool,
+    dry_run: bool,
+) -> Result<()> {
+    if push_paths.is_empty() {
+        return Ok(());
+    }
+    if remap_enabled && !dry_run {
+        let push_remap_root = staging_gemini_root.join(format!("push_remap_{}_{}", stage_label, subdir));
+        fs::create_dir_all(&push_remap_root)?;
+        let (direct_paths, remapped_paths) = stage_files_for_push_remap(
+            local_harness_dir,
+            &push_remap_root,
+            push_paths,
+            deep_remap,
+        )?;
+        if !direct_paths.is_empty() {
+            rsync_harness_relative_paths(
+                probe,
+                subdir,
+                local_harness_dir,
+                &direct_paths,
+                true,
+                update_only,
+                dry_run,
+            )?;
+        }
+        if !remapped_paths.is_empty() {
+            remap_conversation_artifacts(
+                &push_remap_root,
+                stage_cids,
+                local_home,
+                &probe.remote_home,
+                deep_remap,
+            )?;
+            rsync_harness_relative_paths(
+                probe,
+                subdir,
+                &push_remap_root,
+                &remapped_paths,
+                true,
+                update_only,
+                dry_run,
+            )?;
+        }
+    } else {
+        rsync_harness_relative_paths(
+            probe,
+            subdir,
+            local_harness_dir,
+            push_paths,
+            true,
+            update_only,
+            dry_run,
+        )?;
+    }
+    Ok(())
+}
+
 /// Prints a comprehensive `en-US` summary report of the discovered project sessions and bidirectional sync results.
 pub fn print_report(report: &SyncReport, config: &EngineConfig) {
     println!("================================================================================");
@@ -699,6 +869,8 @@ fn run_session_harness(
 
     let mut local_purge_cids = BTreeSet::new();
     let mut remote_purge_cids = BTreeSet::new();
+    let mut pull_split_brain_cids = BTreeSet::new();
+    let mut push_split_brain_cids = BTreeSet::new();
 
     for cid in &all_cids {
         let l_opt = local_discovery.sessions.get(cid);
@@ -833,6 +1005,26 @@ fn run_session_harness(
 
         match action {
             SessionAction::PushToRemote => {
+                if config.mode == SyncMode::Sync {
+                    if let (Some(l), Some(r)) = (l_opt, r_opt) {
+                        if l.step_count > r.step_count
+                            && r.step_count > 0
+                            && !l.last_modified_time.is_empty()
+                            && !r.last_modified_time.is_empty()
+                            && r.last_modified_time > l.last_modified_time
+                        {
+                            log_substep(&format!(
+                                "[WARN] Split-brain divergence detected for {} (Local wins: {} steps @ {}, Remote has {} steps @ {}); backing up remote DB before authoritative push",
+                                cid,
+                                l.step_count,
+                                l.last_modified_time,
+                                r.step_count,
+                                r.last_modified_time
+                            ));
+                            push_split_brain_cids.insert(cid.clone());
+                        }
+                    }
+                }
                 pushed_cids.insert(cid.clone());
                 if let Some(l) = l_opt {
                     pushed_sessions.push(SessionSyncDetail {
@@ -847,6 +1039,26 @@ fn run_session_harness(
                 }
             }
             SessionAction::PullToLocal => {
+                if config.mode == SyncMode::Sync {
+                    if let (Some(l), Some(r)) = (l_opt, r_opt) {
+                        if r.step_count > l.step_count
+                            && l.step_count > 0
+                            && !l.last_modified_time.is_empty()
+                            && !r.last_modified_time.is_empty()
+                            && l.last_modified_time > r.last_modified_time
+                        {
+                            log_substep(&format!(
+                                "[WARN] Split-brain divergence detected for {} (Remote wins: {} steps @ {}, Local has {} steps @ {}); backing up local DB before authoritative pull",
+                                cid,
+                                r.step_count,
+                                r.last_modified_time,
+                                l.step_count,
+                                l.last_modified_time
+                            ));
+                            pull_split_brain_cids.insert(cid.clone());
+                        }
+                    }
+                }
                 pulled_cids.insert(cid.clone());
                 if let Some(r) = r_opt {
                     pulled_sessions.push(SessionSyncDetail {
@@ -903,11 +1115,19 @@ fn run_session_harness(
     let mut remote_merge_stats = MergeStats::default();
 
     // 1. Pull Sessions (Remote -> Local)
-    let mut pull_rel_set = BTreeSet::new();
+    // Authoritative binary state files (`conversations/*.db`, `implicit/*.pb`, `context_state/*`)
+    // for winning pulled sessions MUST transfer with `update_only = false` so a newer filesystem
+    // mtime on a stale/diverged local `.db` never causes `rsync -u` to skip the authoritative DB.
+    let mut pull_auth_set = BTreeSet::new();
+    let mut pull_delta_set = BTreeSet::new();
     for cid in &pulled_cids {
         if let Some(sess) = remote_discovery.sessions.get(cid) {
             for rel in &sess.relative_paths {
-                pull_rel_set.insert(rel.clone());
+                if is_authoritative_session_state_path(rel) {
+                    pull_auth_set.insert(rel.clone());
+                } else {
+                    pull_delta_set.insert(rel.clone());
+                }
             }
         }
     }
@@ -917,24 +1137,34 @@ fn run_session_harness(
                 // When step_count and last_modified_time are already equal on Local and Remote,
                 // only delta-sync non-database/non-protobuf artifacts (e.g. brain/<cid> markdown files)
                 // so machine-remapped conversations/<cid>.db and implicit/<cid>.pb are never clobbered.
-                if !rel.starts_with("conversations/")
-                    && !rel.starts_with("implicit/")
-                    && !rel.starts_with("context_state/")
-                {
-                    pull_rel_set.insert(rel.clone());
+                if !is_authoritative_session_state_path(rel) {
+                    pull_delta_set.insert(rel.clone());
                 }
             }
         }
     }
     for kp in &remote_discovery.knowledge_paths {
-        pull_rel_set.insert(kp.clone());
+        pull_delta_set.insert(kp.clone());
     }
 
-    if !pull_rel_set.is_empty() {
+    if !pull_auth_set.is_empty() || !pull_delta_set.is_empty() {
         log_substep(&format!(
-            "Pulling {} session artifact path(s) from Remote -> Local ...",
-            pull_rel_set.len()
+            "Pulling {} session artifact path(s) from Remote -> Local ({} authoritative state, {} incremental delta) ...",
+            pull_auth_set.len() + pull_delta_set.len(),
+            pull_auth_set.len(),
+            pull_delta_set.len()
         ));
+        if !config.dry_run {
+            for cid in &pull_split_brain_cids {
+                if let Ok(Some(bdir)) = backup_local_split_brain_session(&local_harness_dir, cid) {
+                    log_substep(&format!(
+                        "Backed up diverged local session {} to {}",
+                        cid,
+                        bdir.display()
+                    ));
+                }
+            }
+        }
         remote_checkpoint_or_clean_harness_wals(
             probe,
             subdir,
@@ -942,42 +1172,56 @@ fn run_session_harness(
             false,
             config.dry_run,
         )?;
-        let pull_paths: Vec<String> = pull_rel_set.into_iter().collect();
-        let update_only = config.mode == SyncMode::Sync;
-        rsync_harness_relative_paths(
-            probe,
-            subdir,
-            &local_harness_dir,
-            &pull_paths,
-            false,
-            update_only,
-            config.dry_run,
-        )?;
+        if !pull_auth_set.is_empty() {
+            let pull_auth_paths: Vec<String> = pull_auth_set.into_iter().collect();
+            rsync_harness_relative_paths(
+                probe,
+                subdir,
+                &local_harness_dir,
+                &pull_auth_paths,
+                false,
+                false,
+                config.dry_run,
+            )?;
+            if !config.dry_run {
+                for cid in &pulled_cids {
+                    let _ = fs::remove_file(
+                        local_harness_dir
+                            .join("conversations")
+                            .join(format!("{}.db-wal", cid)),
+                    );
+                    let _ = fs::remove_file(
+                        local_harness_dir
+                            .join("conversations")
+                            .join(format!("{}.db-shm", cid)),
+                    );
+                }
+            }
+        }
+        if !pull_delta_set.is_empty() {
+            let pull_delta_paths: Vec<String> = pull_delta_set.into_iter().collect();
+            let update_only = config.mode == SyncMode::Sync;
+            rsync_harness_relative_paths(
+                probe,
+                subdir,
+                &local_harness_dir,
+                &pull_delta_paths,
+                false,
+                update_only,
+                config.dry_run,
+            )?;
+        }
 
-        if !config.dry_run {
-            for cid in &pulled_cids {
-                let _ = fs::remove_file(
-                    local_harness_dir
-                        .join("conversations")
-                        .join(format!("{}.db-wal", cid)),
-                );
-                let _ = fs::remove_file(
-                    local_harness_dir
-                        .join("conversations")
-                        .join(format!("{}.db-shm", cid)),
-                );
-            }
-            if remap_enabled {
-                let mut pull_remap_cids = pulled_cids.clone();
-                pull_remap_cids.extend(delta_both_cids.iter().cloned());
-                remap_conversation_artifacts(
-                    &local_harness_dir,
-                    &pull_remap_cids,
-                    &probe.remote_home,
-                    &config.local_home,
-                    config.deep_remap,
-                )?;
-            }
+        if !config.dry_run && remap_enabled {
+            let mut pull_remap_cids = pulled_cids.clone();
+            pull_remap_cids.extend(delta_both_cids.iter().cloned());
+            remap_conversation_artifacts(
+                &local_harness_dir,
+                &pull_remap_cids,
+                &probe.remote_home,
+                &config.local_home,
+                config.deep_remap,
+            )?;
         }
     }
 
@@ -1078,87 +1322,84 @@ fn run_session_harness(
     }
 
     // 2. Push Sessions (Local -> Remote)
-    let mut push_rel_set = BTreeSet::new();
+    // Symmetrically to Pull, authoritative binary state files for winning pushed sessions
+    // transfer with `update_only = false` so a newer filesystem mtime on a stale remote `.db`
+    // never blocks the authoritative overwrite.
+    let mut push_auth_set = BTreeSet::new();
+    let mut push_delta_set = BTreeSet::new();
     for cid in &pushed_cids {
         if let Some(sess) = local_discovery.sessions.get(cid) {
             for rel in &sess.relative_paths {
-                push_rel_set.insert(rel.clone());
+                if is_authoritative_session_state_path(rel) {
+                    push_auth_set.insert(rel.clone());
+                } else {
+                    push_delta_set.insert(rel.clone());
+                }
             }
         }
     }
     for cid in &delta_both_cids {
         if let Some(sess) = local_discovery.sessions.get(cid) {
             for rel in &sess.relative_paths {
-                if !rel.starts_with("conversations/")
-                    && !rel.starts_with("implicit/")
-                    && !rel.starts_with("context_state/")
-                {
-                    push_rel_set.insert(rel.clone());
+                if !is_authoritative_session_state_path(rel) {
+                    push_delta_set.insert(rel.clone());
                 }
             }
         }
     }
     for kp in &local_discovery.knowledge_paths {
-        push_rel_set.insert(kp.clone());
+        push_delta_set.insert(kp.clone());
     }
 
-    if !push_rel_set.is_empty() {
+    if !push_auth_set.is_empty() || !push_delta_set.is_empty() {
         log_substep(&format!(
-            "Pushing {} session artifact path(s) from Local -> Remote ({}) ...",
-            push_rel_set.len(),
+            "Pushing {} session artifact path(s) from Local -> Remote ({} authoritative state, {} incremental delta, {}) ...",
+            push_auth_set.len() + push_delta_set.len(),
+            push_auth_set.len(),
+            push_delta_set.len(),
             format_bytes(local_discovery.total_bytes)
         ));
-        let push_paths: Vec<String> = push_rel_set.into_iter().collect();
-        let update_only = config.mode == SyncMode::Sync;
-
-        if remap_enabled && !config.dry_run {
-            let push_remap_root = staging_gemini_root.join(format!("push_remap_{}", subdir));
-            fs::create_dir_all(&push_remap_root)?;
-            let (direct_paths, remapped_paths) = stage_files_for_push_remap(
-                &local_harness_dir,
-                &push_remap_root,
-                &push_paths,
-                config.deep_remap,
-            )?;
-
-            if !direct_paths.is_empty() {
-                rsync_harness_relative_paths(
-                    probe,
-                    subdir,
-                    &local_harness_dir,
-                    &direct_paths,
-                    true,
-                    update_only,
-                    config.dry_run,
-                )?;
+        if !config.dry_run {
+            for cid in &push_split_brain_cids {
+                let _ = backup_remote_split_brain_session(probe, subdir, cid);
             }
-            if !remapped_paths.is_empty() {
-                let mut stage_cids = pushed_cids.clone();
-                stage_cids.extend(delta_both_cids.iter().cloned());
-                remap_conversation_artifacts(
-                    &push_remap_root,
-                    &stage_cids,
-                    &config.local_home,
-                    &probe.remote_home,
-                    config.deep_remap,
-                )?;
-                rsync_harness_relative_paths(
-                    probe,
-                    subdir,
-                    &push_remap_root,
-                    &remapped_paths,
-                    true,
-                    update_only,
-                    config.dry_run,
-                )?;
-            }
-        } else {
-            rsync_harness_relative_paths(
+        }
+
+        let mut stage_cids = pushed_cids.clone();
+        stage_cids.extend(delta_both_cids.iter().cloned());
+
+        if !push_auth_set.is_empty() {
+            let push_auth_paths: Vec<String> = push_auth_set.into_iter().collect();
+            push_harness_path_batch(
                 probe,
                 subdir,
                 &local_harness_dir,
-                &push_paths,
-                true,
+                staging_gemini_root,
+                "auth",
+                &push_auth_paths,
+                &stage_cids,
+                &config.local_home,
+                remap_enabled,
+                config.deep_remap,
+                false,
+                config.dry_run,
+            )?;
+        }
+
+        if !push_delta_set.is_empty() {
+            let push_delta_paths: Vec<String> = push_delta_set.into_iter().collect();
+            let update_only = config.mode == SyncMode::Sync;
+            push_harness_path_batch(
+                probe,
+                subdir,
+                &local_harness_dir,
+                staging_gemini_root,
+                "delta",
+                &push_delta_paths,
+                &stage_cids,
+                &config.local_home,
+                remap_enabled,
+                config.deep_remap,
                 update_only,
                 config.dry_run,
             )?;
