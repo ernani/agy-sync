@@ -676,6 +676,18 @@ fn test_global_catalog_skills_plugins_version_diff_quarantine_and_actions() {
     fs::create_dir_all(&l_new).unwrap();
     fs::write(l_new.join("SKILL.md"), "New unprefixed\n").unwrap();
 
+    // 6. External symlink outside $HOME (e.g., network/FUSE monorepo mount) must be detected & quarantined
+    //    via lstat without dereferencing or walking the external target
+    #[cfg(unix)]
+    {
+        fs::create_dir_all(remote_home.join(".gemini/config/plugins")).unwrap();
+        std::os::unix::fs::symlink(
+            "/nonexistent_fuse_depot/src/plugins/host-bound-plugin",
+            remote_home.join(".gemini/config/plugins/host-bound-plugin"),
+        )
+        .unwrap();
+    }
+
     let cats = CatalogCategory::parse_filter_list(&[]).unwrap();
     let l_items = scan_catalog_at_home(&local_home, &cats).unwrap();
     let r_items = scan_catalog_at_home(&remote_home, &cats).unwrap();
@@ -713,6 +725,14 @@ fn test_global_catalog_skills_plugins_version_diff_quarantine_and_actions() {
         find_entry("legacy-autoloop").suggested_action,
         CatalogAction::RemoveRemoteOnly
     );
+    #[cfg(unix)]
+    {
+        let ext_plug = find_entry("host-bound-plugin");
+        assert!(ext_plug.quarantined);
+        assert_eq!(ext_plug.suggested_action, CatalogAction::KeepAsIs);
+        assert!(ext_plug.remote.as_ref().unwrap().is_external_symlink);
+        assert_eq!(ext_plug.remote.as_ref().unwrap().file_count, 0);
+    }
 
     // Execute KeepLocalPush, KeepRemotePull, and RemoveRemoteOnly
     let ep = RemoteEndpoint::LocalRoot {
