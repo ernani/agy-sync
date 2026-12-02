@@ -23,8 +23,9 @@ Built as **one unified codebase for any multi-machine developer workflow**—whe
 
 - **Schema-Less Recursive Protobuf Wire-Format Rewriter**:
   - Directly parses and rewrites `$HOME` path prefixes (`/Users/<user>` $\leftrightarrow$ Linux `$HOME`) inside compiled Protobuf blobs (`*_summaries_proto.pb`, `raw_summary`, `trajectory_metadata_blob`, `implicit/*.pb`) by traversing nested length-delimited messages and recalculating all enclosing *varint* byte lengths bottom-up—without requiring `.proto` schema definitions.
-- **Surgical Multi-Index Merging & Deep Self-Healing**:
+- **Surgical Multi-Index Merging, Split-Brain Guard & Deep Self-Healing**:
   - Upserts only the target project's conversations into `conversation_summaries.db`, `conversations_fts` (FTS5 full-text search chunks), and `*_summaries_proto.pb` (with passive SQLite WAL checkpointing, rolling backups under `.sync_backups/latest/`, and automatic schema migration for legacy `conversation_summaries.db` tables) without disturbing any other project on either workstation.
+  - Transfers authoritative per-session binary state (`conversations/*.db`, `implicit/*.pb`, `context_state/*`) for winning sessions (`step_count`-authoritative) without `rsync -u` so a newer local `mtime` on a diverged session never blocks overwriting the stale DB; automatically saves a pre-overwrite snapshot of the losing DB + transcripts under `.sync_backups/split_brain_<epoch>/<cid>/`.
   - Automatically deep-scans per-conversation `conversations/<id>.db` (`trajectory_metadata_blob`) and `implicit/<id>.pb` files to self-heal any unremapped foreign `$HOME` paths.
 - **Full Recursive Subagent & Artifact Graph Discovery**:
   - Traces root conversations via `workspace_uris` (including cross-OS relative workspace path matching), recursively discovers child subagent/swarm sessions at any depth via `parent_conversation_id` and `brain/<id>/.system_generated/messages/*.json`, and correlates orphan `brain/<id>/` directories and `knowledge/*/metadata.json` entries.
@@ -156,7 +157,8 @@ agy-sync pull
 # 8. Cross-harness local project migration & coexistence wizard
 agy-sync migrate
 
-# 9. Compare & reconcile global skills, plugins, extensions, and custom agents across hosts
+# 9. Compare & reconcile global instructions (AGENTS.md/GEMINI.md), rules, skills, plugins, extensions, and custom agents across hosts
 agy-sync --dry-run skills --remote my-workstation.example.com
 agy-sync skills --remote my-workstation.example.com
+agy-sync --dry-run skills --kind instructions,rules --remote my-workstation.example.com
 ```
