@@ -614,6 +614,41 @@ fn build_item_meta(
         }
     }
 
+    if is_external_symlink {
+        let mut custom_roots = BTreeSet::new();
+        let mut gemini_subdirs = BTreeSet::new();
+        if let Some(ref ext_t) = external_symlink_target {
+            scan_non_portable_markers_in_text(ext_t, &mut custom_roots, &mut gemini_subdirs);
+        }
+        let max_mtime = sym_meta
+            .modified()
+            .ok()
+            .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let digest_input = format!(
+            "symlink:{}",
+            external_symlink_target.as_deref().unwrap_or("")
+        );
+        let content_digest = sha256_hex(digest_input.as_bytes())[..10].to_string();
+        return Some(CatalogItemMeta {
+            category,
+            name: name.to_string(),
+            rel_home_path: rel_home_path.to_string(),
+            is_file: false,
+            version: None,
+            version_source: None,
+            file_count: 0,
+            latest_mtime_secs: max_mtime,
+            content_digest,
+            is_external_symlink: true,
+            external_symlink_target,
+            skill_symlink_rels,
+            referenced_custom_roots: custom_roots.into_iter().collect(),
+            referenced_gemini_subdirs: gemini_subdirs.into_iter().collect(),
+        });
+    }
+
     let real_meta = fs::metadata(&full).ok()?;
     let is_file = real_meta.is_file();
     if !is_file && !real_meta.is_dir() {
@@ -1024,6 +1059,33 @@ def build_meta(cat, name, rel_path, skill_links):
         if not resolved.startswith(home):
             is_ext_sym = True
             ext_target = resolved
+    if is_ext_sym:
+        st = os.lstat(full)
+        max_m = int(st.st_mtime)
+        custom_roots = set()
+        gemini_subs = set()
+        if ext_target:
+            parts = ext_target.strip("/").split("/")
+            if len(parts) >= 2 and parts[0] not in STD_ROOTS:
+                custom_roots.add("/" + parts[0])
+            scan_markers(ext_target, custom_roots, gemini_subs)
+        digest = hashlib.sha256(f"symlink:{{ext_target or ''}}".encode("utf-8")).hexdigest()[:10]
+        return {{
+            "category": cat,
+            "name": name,
+            "rel_home_path": rel_path,
+            "is_file": False,
+            "version": None,
+            "version_source": None,
+            "file_count": 0,
+            "latest_mtime_secs": max_m,
+            "content_digest": digest,
+            "is_external_symlink": True,
+            "external_symlink_target": ext_target,
+            "skill_symlink_rels": skill_links,
+            "referenced_custom_roots": sorted(custom_roots),
+            "referenced_gemini_subdirs": sorted(gemini_subs),
+        }}
     if not os.path.exists(full):
         return None
     is_file = os.path.isfile(full)
